@@ -1,8 +1,7 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, startTransition, useMemo } from "react";
 import { createBrowserClient } from "@supabase/ssr";
-import ReactMarkdown from "react-markdown";
 
 interface PendingConfirmation {
   tool_call_id: string;
@@ -102,18 +101,27 @@ export function ChatInterface({
   const [sessionList, setSessionList] = useState<SessionItem[]>(sessions);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   // Token batching: accumulate SSE tokens and flush via rAF (~16ms) instead of
   // calling setMessages on every single token (which was blocking the main thread).
   const streamTokenBuf = useRef("");
   const streamRafId = useRef<number | null>(null);
 
-  const supabase = createBrowserClient(
+  const supabase = useMemo(() => createBrowserClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-  );
+  ), []);
+
+  const messagesLengthRef = useRef(messages.length);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    // Only auto-scroll when a new message is added, not on every token update.
+    // scrollIntoView({ behavior: "smooth" }) is expensive and stacks animations when
+    // called every 16ms during streaming — it competes with click/input events.
+    if (messages.length !== messagesLengthRef.current) {
+      messagesLengthRef.current = messages.length;
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
   }, [messages]);
 
   function scheduleTokenFlush() {
@@ -131,11 +139,18 @@ export function ChatInterface({
         }
         return next;
       });
+      // Instant scroll (no animation) while streaming — cheap, no stacked animations.
+      const el = scrollContainerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
     });
   }
 
   async function handleSwitchSession(sessionId: string) {
     if (sessionId === activeSessionId) return;
+
+    // Optimistic update: switch session immediately, load messages in background
+    setActiveSessionId(sessionId);
+    setMessages([]);
 
     const { data: rawMsgs } = await supabase
       .from("agent_messages")
@@ -165,7 +180,6 @@ export function ChatInterface({
         : null;
 
     setMessages(buildInitialMessages(rawMsgs ?? [], pending));
-    setActiveSessionId(sessionId);
   }
 
   async function handleNewSession() {
@@ -180,8 +194,8 @@ export function ChatInterface({
 
   async function handleClearSession() {
     if (!activeSessionId) return;
-    await fetch(`/api/sessions/${activeSessionId}/clear`, { method: "POST" });
-    setMessages([]);
+    setMessages([]); // Optimistic — clear immediately, fire request in background
+    fetch(`/api/sessions/${activeSessionId}/clear`, { method: "POST" }).catch(() => {});
   }
 
   async function handleConfirm(index: number, action: "approve" | "reject") {
@@ -310,13 +324,20 @@ export function ChatInterface({
               const remaining = streamTokenBuf.current;
               streamTokenBuf.current = "";
 
-              setMessages((prev) => {
-                const next = [...prev];
-                const last = next[next.length - 1];
-                const streamed = (last?.content ?? "") + remaining;
-                const finalContent = chunk.response?.trim() ? chunk.response : streamed.trim() ? streamed : "";
-                next[next.length - 1] = { role: "assistant", content: finalContent };
-                return next;
+              // 1. Enable input immediately (urgent update)
+              setLoading(false);
+              // 2. Apply markdown as a low-priority transition so the input
+              //    re-enables BEFORE the markdown formatting is painted —
+              //    eliminates the visible "plain text → bold → input enabled" flash.
+              startTransition(() => {
+                setMessages((prev) => {
+                  const next = [...prev];
+                  const last = next[next.length - 1];
+                  const streamed = (last?.content ?? "") + remaining;
+                  const finalContent = chunk.response?.trim() ? chunk.response : streamed.trim() ? streamed : "";
+                  next[next.length - 1] = { role: "assistant", content: finalContent };
+                  return next;
+                });
               });
 
             } else if (chunk.type === "pending") {
@@ -332,6 +353,7 @@ export function ChatInterface({
               });
 
             } else if (chunk.type === "error") {
+              setLoading(false);
               setMessages((prev) => {
                 const next = [...prev];
                 next[next.length - 1] = { role: "assistant", content: "Error al procesar tu mensaje. Intenta de nuevo." };
@@ -366,7 +388,7 @@ export function ChatInterface({
       <aside
         className={`${
           sidebarOpen ? "w-64" : "w-0"
-        } flex-shrink-0 overflow-hidden border-r border-neutral-200 transition-all dark:border-neutral-800`}
+        } flex-shrink-0 overflow-hidden border-r border-neutral-200 transition-[width] duration-200 dark:border-neutral-800`}
       >
         <div className="flex h-full w-64 flex-col">
           <div className="p-3">
@@ -431,7 +453,7 @@ export function ChatInterface({
         </div>
 
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto px-4 py-6">
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-6">
           <div className="mx-auto max-w-2xl space-y-4">
             {messages.length === 0 && (
               <div className="text-center text-sm text-neutral-400 py-20">
@@ -456,7 +478,7 @@ export function ChatInterface({
                   {msg.role === "user" ? (
                     <p className="whitespace-pre-wrap">{msg.content}</p>
                   ) : (
-                    <div className="prose prose-sm max-w-none dark:prose-invert prose-p:my-1 prose-li:my-0.5 prose-ul:my-1 prose-ol:my-1 prose-strong:font-semibold">
+                    <div>
                       {msg.toolCalls && msg.toolCalls.length > 0 && (
                         <p className="text-xs text-neutral-400 dark:text-neutral-500 mb-1 italic">
                           {msg.toolCalls.map(t => {
@@ -467,12 +489,7 @@ export function ChatInterface({
                         </p>
                       )}
                       {msg.content ? (
-                        msg.streaming ? (
-                          // Plain text during streaming — avoids O(n²) markdown re-parsing per token
-                          <span className="whitespace-pre-wrap">{msg.content}</span>
-                        ) : (
-                          <ReactMarkdown>{msg.content}</ReactMarkdown>
-                        )
+                        <p className="whitespace-pre-wrap">{msg.content}</p>
                       ) : msg.streaming ? (
                         <span className="animate-pulse text-neutral-400">▍</span>
                       ) : null}

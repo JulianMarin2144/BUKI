@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { LoginForm } from "./login-form";
 
@@ -19,9 +20,9 @@ export default async function LoginPage() {
         <LoginForm />
         <p className="text-center text-sm text-neutral-500">
           ¿No tienes cuenta?{" "}
-          <a href="/signup" className="text-blue-600 hover:underline">
+          <Link href="/signup" className="text-blue-600 hover:underline">
             Crear cuenta
-          </a>
+          </Link>
         </p>
       </div>
     </main>

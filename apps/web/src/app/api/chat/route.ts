@@ -5,6 +5,70 @@ import { runAgentStream, clearCheckpoint } from "@agents/agent";
 import type { StreamChunk } from "@agents/agent";
 // v6 - always stream; repair broken tool_calls from additional_kwargs after response
 
+// ── User context cache ────────────────────────────────────────────────────────
+// Avoids 3 Supabase REST queries (profile + tools + integrations) on every message.
+// TTL is short (60s) so settings changes propagate quickly.
+
+interface UserContext {
+  profile: { agent_system_prompt: string | null; agent_name: string | null } | null;
+  toolSettings: Array<Record<string, unknown>> | null;
+  integrations: Array<Record<string, unknown>> | null;
+  githubToken: string | undefined;
+  bukConfig: { tenant: string; country: string; token: string } | undefined;
+  expiresAt: number;
+}
+
+const USER_CTX_TTL_MS = 60_000;
+const userContextCache = new Map<string, UserContext>();
+
+async function getUserContext(supabase: Awaited<ReturnType<typeof createClient>>, userId: string): Promise<UserContext> {
+  const cached = userContextCache.get(userId);
+  if (cached && cached.expiresAt > Date.now()) {
+    console.log("[chat] user context served from cache");
+    return cached;
+  }
+
+  const t0 = Date.now();
+  const [profileResult, toolSettingsResult, integrationsResult] = await Promise.all([
+    supabase.from("profiles").select("agent_system_prompt, agent_name").eq("id", userId).single(),
+    supabase.from("user_tool_settings").select("*").eq("user_id", userId),
+    supabase.from("user_integrations").select("*").eq("user_id", userId).eq("status", "active"),
+  ]);
+
+  const integrations = integrationsResult.data;
+
+  let githubToken: string | undefined;
+  const githubIntegration = (integrations ?? []).find(
+    (i: Record<string, unknown>) => i.provider === "github"
+  );
+  if (githubIntegration?.encrypted_tokens) {
+    try { githubToken = decrypt(githubIntegration.encrypted_tokens as string); }
+    catch (err) { console.error("Failed to decrypt GitHub token:", err); }
+  }
+
+  let bukConfig: { tenant: string; country: string; token: string } | undefined;
+  const bukIntegration = (integrations ?? []).find(
+    (i: Record<string, unknown>) => i.provider === "buk"
+  );
+  if (bukIntegration?.encrypted_tokens) {
+    try { bukConfig = JSON.parse(decrypt(bukIntegration.encrypted_tokens as string)); }
+    catch (err) { console.error("[chat] Failed to decrypt BUK config:", err); }
+  }
+
+  const ctx: UserContext = {
+    profile: profileResult.data as UserContext["profile"],
+    toolSettings: toolSettingsResult.data,
+    integrations,
+    githubToken,
+    bukConfig,
+    expiresAt: Date.now() + USER_CTX_TTL_MS,
+  };
+
+  userContextCache.set(userId, ctx);
+  console.log(`[chat] user context fetched in ${Date.now() - t0}ms (cached for ${USER_CTX_TTL_MS / 1000}s)`);
+  return ctx;
+}
+
 function isCorruptSessionError(err: unknown): boolean {
   const candidates: string[] = [];
   candidates.push(String(err));
@@ -34,39 +98,7 @@ export async function POST(request: Request) {
 
     const db = createServerClient();
 
-    const [profileResult, toolSettingsResult, integrationsResult] = await Promise.all([
-      supabase.from("profiles").select("agent_system_prompt, agent_name").eq("id", user.id).single(),
-      supabase.from("user_tool_settings").select("*").eq("user_id", user.id),
-      supabase.from("user_integrations").select("*").eq("user_id", user.id).eq("status", "active"),
-    ]);
-
-    const profile = profileResult.data;
-    const toolSettings = toolSettingsResult.data;
-    const integrations = integrationsResult.data;
-
-    let githubToken: string | undefined;
-    const githubIntegration = (integrations ?? []).find(
-      (i: Record<string, unknown>) => i.provider === "github"
-    );
-    if (githubIntegration?.encrypted_tokens) {
-      try {
-        githubToken = decrypt(githubIntegration.encrypted_tokens as string);
-      } catch (err) {
-        console.error("Failed to decrypt GitHub token:", err);
-      }
-    }
-
-    let bukConfig: { tenant: string; country: string; token: string } | undefined;
-    const bukIntegration = (integrations ?? []).find(
-      (i: Record<string, unknown>) => i.provider === "buk"
-    );
-    if (bukIntegration?.encrypted_tokens) {
-      try {
-        bukConfig = JSON.parse(decrypt(bukIntegration.encrypted_tokens as string));
-      } catch (err) {
-        console.error("[chat] Failed to decrypt BUK config:", err);
-      }
-    }
+    const { profile, toolSettings, integrations, githubToken, bukConfig } = await getUserContext(supabase, user.id);
 
     let session;
     if (requestedSessionId) {

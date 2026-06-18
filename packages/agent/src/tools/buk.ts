@@ -13,8 +13,9 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-/** 3-minute TTL. HR data changes rarely; cache eliminates repeated full fetches within a session. */
-const CACHE_TTL_MS = 3 * 60 * 1000;
+/** 10-minute TTL for employees/areas (slow to fetch, rarely change). Absences/vacations stay at 3 min. */
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_TTL_SHORT_MS = 3 * 60 * 1000;
 
 /** Max records sent to the LLM per BUK response. Keeps token usage predictable. */
 const MAX_RECORDS_FOR_LLM = 50;
@@ -190,7 +191,7 @@ async function fetchAllAbsences(config: BukConfig): Promise<Array<Record<string,
   }
   const raw = await bukFetch(config, "/absences");
   const data = unwrapArray(raw);
-  absencesCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+  absencesCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_SHORT_MS });
   return data;
 }
 
@@ -204,7 +205,7 @@ async function fetchAllVacations(config: BukConfig): Promise<Array<Record<string
   }
   const raw = await bukFetch(config, "/vacations");
   const data = unwrapArray(raw);
-  vacationsCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+  vacationsCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_SHORT_MS });
   return data;
 }
 

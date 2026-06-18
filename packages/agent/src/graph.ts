@@ -110,6 +110,14 @@ function buildConfirmationMessage(
 
 const MAX_TOOL_ITERATIONS = 10;
 
+/** Truncate tool result content to avoid bloating LLM context on subsequent turns. */
+const MAX_TOOL_RESULT_BYTES = 8_192;
+function truncateToolResult(content: string): string {
+  if (content.length <= MAX_TOOL_RESULT_BYTES) return content;
+  const truncated = content.slice(0, MAX_TOOL_RESULT_BYTES);
+  return truncated + `\n...[truncated, ${content.length - MAX_TOOL_RESULT_BYTES} bytes omitted]`;
+}
+
 export async function runAgent(input: AgentInput): Promise<AgentOutput> {
   const {
     message,
@@ -185,7 +193,7 @@ export async function runAgent(input: AgentInput): Promise<AgentOutput> {
           try {
             const result = await autoHandler(tc.args as Record<string, unknown>, toolCtx);
             await updateToolCallStatus(db, record.id, "executed", result);
-            results.push(new ToolMessage({ content: JSON.stringify(result), tool_call_id: tc.id! }));
+            results.push(new ToolMessage({ content: truncateToolResult(JSON.stringify(result)), tool_call_id: tc.id! }));
           } catch (err) {
             const errResult = { error: String(err) };
             await updateToolCallStatus(db, record.id, "failed", errResult);
@@ -229,7 +237,7 @@ export async function runAgent(input: AgentInput): Promise<AgentOutput> {
         try {
           const result = await confirmedHandler(tc.args as Record<string, unknown>, toolCtx);
           await updateToolCallStatus(db, record.id, "executed", result);
-          results.push(new ToolMessage({ content: JSON.stringify(result), tool_call_id: tc.id! }));
+          results.push(new ToolMessage({ content: truncateToolResult(JSON.stringify(result)), tool_call_id: tc.id! }));
         } catch (err) {
           const errResult = { error: String(err) };
           await updateToolCallStatus(db, record.id, "failed", errResult);
@@ -253,7 +261,7 @@ export async function runAgent(input: AgentInput): Promise<AgentOutput> {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const rawResult = await (matchingTool as any).invoke(tc.args, config);
         results.push(
-          new ToolMessage({ content: String(rawResult), tool_call_id: tc.id! })
+          new ToolMessage({ content: truncateToolResult(String(rawResult)), tool_call_id: tc.id! })
         );
       } catch (err) {
         results.push(
@@ -568,7 +576,7 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
               try {
                 const result = await autoHandler(tc.args as Record<string, unknown>, toolCtx);
                 await updateToolCallStatus(db, record.id, "executed", result);
-                return new ToolMessage({ content: JSON.stringify(result), tool_call_id: tc.id! });
+                return new ToolMessage({ content: truncateToolResult(JSON.stringify(result)), tool_call_id: tc.id! });
               } catch (err) {
                 const errResult = { error: String(err) };
                 await updateToolCallStatus(db, record.id, "failed", errResult);
@@ -584,7 +592,7 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
           try {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const rawResult = await (matchingTool as any).invoke(tc.args, config);
-            return new ToolMessage({ content: String(rawResult), tool_call_id: tc.id! });
+            return new ToolMessage({ content: truncateToolResult(String(rawResult)), tool_call_id: tc.id! });
           } catch (err) {
             return new ToolMessage({ content: JSON.stringify({ error: String(err) }), tool_call_id: tc.id! });
           }
@@ -608,7 +616,7 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
           try {
             const result = await autoHandler(tc.args as Record<string, unknown>, toolCtx);
             await updateToolCallStatus(db, record.id, "executed", result);
-            results.push(new ToolMessage({ content: JSON.stringify(result), tool_call_id: tc.id! }));
+            results.push(new ToolMessage({ content: truncateToolResult(JSON.stringify(result)), tool_call_id: tc.id! }));
           } catch (err) {
             const errResult = { error: String(err) };
             await updateToolCallStatus(db, record.id, "failed", errResult);
@@ -637,7 +645,7 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
         try {
           const result = await confirmedHandler(tc.args as Record<string, unknown>, toolCtx);
           await updateToolCallStatus(db, record.id, "executed", result);
-          results.push(new ToolMessage({ content: JSON.stringify(result), tool_call_id: tc.id! }));
+          results.push(new ToolMessage({ content: truncateToolResult(JSON.stringify(result)), tool_call_id: tc.id! }));
         } catch (err) {
           const errResult = { error: String(err) };
           await updateToolCallStatus(db, record.id, "failed", errResult);
@@ -654,7 +662,7 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const rawResult = await (matchingTool as any).invoke(tc.args, config);
-        results.push(new ToolMessage({ content: String(rawResult), tool_call_id: tc.id! }));
+        results.push(new ToolMessage({ content: truncateToolResult(String(rawResult)), tool_call_id: tc.id! }));
       } catch (err) {
         results.push(new ToolMessage({ content: JSON.stringify({ error: String(err) }), tool_call_id: tc.id! }));
       }

@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation";
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { ChatInterface } from "./chat-interface";
 
@@ -85,8 +86,8 @@ export default async function ChatPage() {
       : null;
 
   return (
-    <div className="flex min-h-screen flex-col">
-      <header className="flex items-center justify-between border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
+    <div className="flex h-screen flex-col overflow-hidden">
+      <header className="flex shrink-0 items-center justify-between border-b border-neutral-200 px-4 py-3 dark:border-neutral-800">
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-600 text-sm font-bold text-white">
             {(profile.agent_name as string)?.[0]?.toUpperCase() ?? "A"}
@@ -97,12 +98,12 @@ export default async function ChatPage() {
           </div>
         </div>
         <div className="flex gap-2">
-          <a
+          <Link
             href="/settings"
             className="rounded-md border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-50 dark:border-neutral-700 dark:hover:bg-neutral-900"
           >
             Ajustes
-          </a>
+          </Link>
           <form action="/api/auth/signout" method="POST">
             <button
               type="submit"
