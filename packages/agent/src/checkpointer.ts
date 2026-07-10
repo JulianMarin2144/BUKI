@@ -1,44 +1,46 @@
-import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
+import { MemorySaver } from "@langchain/langgraph";
 import pg from "pg";
 
-let _saver: PostgresSaver | null = null;
+// MemorySaver keeps LangGraph checkpoint state in-memory (per process).
+// This eliminates the ~12s overhead from 5+ Postgres round-trips per request
+// (PostgresSaver was writing to Supabase after every node execution).
+// Trade-off: state is lost on server restart, but the app already has
+// auto-recovery for corrupt sessions and messages are persisted in agent_messages.
+let _saver: MemorySaver | null = null;
 
-/**
- * Returns a singleton PostgresSaver backed by DATABASE_URL.
- * On first call, creates the LangGraph checkpoint tables (idempotent).
- *
- * Requires a direct (non-pooler) Postgres connection because LangGraph
- * checkpoint operations use advisory locks.
- */
-export async function getCheckpointer(): Promise<PostgresSaver> {
+export async function getCheckpointer(): Promise<MemorySaver> {
   if (!_saver) {
-    const url = process.env.DATABASE_URL;
-    if (!url) {
-      throw new Error("DATABASE_URL environment variable is required for LangGraph checkpointing");
-    }
-    _saver = PostgresSaver.fromConnString(url);
-    await _saver.setup();
+    _saver = new MemorySaver();
+    console.log("[checkpointer] using MemorySaver (in-memory, ~0ms per checkpoint)");
   }
   return _saver;
 }
 
 /**
- * Deletes all LangGraph checkpoint data for a given session (thread_id).
- * Call this when resetting a session to avoid corrupt state errors.
+ * Clears all LangGraph checkpoint state for a given session.
+ * With MemorySaver, deletes from its internal storage Map.
+ * Also cleans up Postgres tables if they exist (legacy cleanup).
  */
 export async function clearCheckpoint(sessionId: string): Promise<void> {
+  // Clear in-memory state
+  if (_saver) {
+    const storage = (_saver as unknown as { storage?: Map<string, unknown> }).storage;
+    if (storage instanceof Map) {
+      storage.delete(sessionId);
+    }
+  }
+
+  // Legacy: also clear from Postgres tables if DATABASE_URL is set
   const url = process.env.DATABASE_URL;
   if (!url) return;
   const client = new pg.Client({ connectionString: url });
   try {
     await client.connect();
-    // LangGraph PostgresSaver tables; thread_id maps to our sessionId
     await client.query("DELETE FROM checkpoint_writes WHERE thread_id = $1", [sessionId]);
     await client.query("DELETE FROM checkpoint_blobs WHERE thread_id = $1", [sessionId]);
     await client.query("DELETE FROM checkpoints WHERE thread_id = $1", [sessionId]);
-  } catch (err) {
-    // Tables may not exist yet; ignore
-    console.warn("[checkpointer] clearCheckpoint warning:", err);
+  } catch {
+    // Tables may not exist; ignore
   } finally {
     await client.end();
   }
