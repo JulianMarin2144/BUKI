@@ -232,6 +232,23 @@ export const TOOL_CATALOG: ToolDefinition[] = [
     displayDescription: "Lista las ausencias de empleados registradas en BUK.",
   },
   {
+    id: "buk_get_vacations_available",
+    name: "buk_get_vacations_available",
+    description: "Gets the available (accrued) vacation days for a specific employee from BUK. Use this when the user asks how many vacation days an employee has available, their vacation balance, or how many days they can take. Requires the employee's BUK ID — use buk_list_employees first to find it.",
+    risk: "low",
+    requires_integration: "buk",
+    parameters_schema: {
+      type: "object",
+      properties: {
+        employee_id: { type: "number", description: "BUK employee ID (person_id) — required" },
+        discount: { type: "boolean", description: "If true, deducts future scheduled vacations from the balance (default: false)" },
+      },
+      required: ["employee_id"],
+    },
+    displayName: "BUK: días de vacaciones disponibles",
+    displayDescription: "Consulta los días de vacaciones disponibles (saldo) de un empleado en BUK.",
+  },
+  {
     id: "buk_list_vacations",
     name: "buk_list_vacations",
     description: "Lists vacation requests or available vacation days from BUK. If employee_id is provided, returns available days for that employee. Otherwise returns all vacation records.",

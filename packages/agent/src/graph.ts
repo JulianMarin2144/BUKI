@@ -36,6 +36,7 @@ import {
   createToolCall,
   updateToolCallStatus,
   findExistingPendingToolCall,
+  getPendingToolCall,
 } from "@agents/db";
 import { getCheckpointer } from "./checkpointer";
 import { GraphState } from "./state";
@@ -57,6 +58,8 @@ export interface AgentInput {
   bukConfig?: { tenant: string; country: string; token: string };
   /** Skip HITL interrupts and auto-approve all tool calls. Use only for unattended runs (e.g. cron). */
   bypassConfirmation?: boolean;
+  /** Pending tool call id when resuming HITL — used if the in-memory checkpoint was lost. */
+  pendingToolCallId?: string;
 }
 
 export interface AgentOutput {
@@ -112,6 +115,71 @@ const MAX_TOOL_ITERATIONS = 10;
 
 /** Truncate tool result content to avoid bloating LLM context on subsequent turns. */
 const MAX_TOOL_RESULT_BYTES = 8_192;
+
+function formatToolResultResponse(
+  toolName: string,
+  result: Record<string, unknown>
+): string {
+  if (toolName === "github_create_issue" && result.issue_url) {
+    return `Issue creado correctamente: #${result.issue_number} — ${result.issue_url}`;
+  }
+  if (toolName === "github_create_repo" && result.html_url) {
+    return `Repositorio creado: ${result.full_name} — ${result.html_url}`;
+  }
+  return typeof result.message === "string" ? result.message : JSON.stringify(result);
+}
+
+/** Execute or reject a pending tool call when LangGraph checkpoint is unavailable. */
+async function resolvePendingToolCallFallback(
+  input: AgentInput,
+  decision: "approve" | "reject"
+): Promise<AgentOutput | null> {
+  const { pendingToolCallId, db, sessionId, userId, enabledTools, integrations, githubToken, bukConfig } =
+    input;
+  if (!pendingToolCallId) return null;
+
+  const record = await getPendingToolCall(db, pendingToolCallId);
+  if (!record) return null;
+
+  const toolCtx: ToolContext = {
+    db,
+    userId,
+    sessionId,
+    enabledTools,
+    integrations,
+    githubToken,
+    bukConfig,
+  };
+
+  if (decision === "reject") {
+    await updateToolCallStatus(db, record.id, "rejected");
+    const response = "Acción cancelada por el usuario.";
+    await addMessage(db, sessionId, "assistant", response);
+    return { response, toolCalls: [record.tool_name] };
+  }
+
+  await updateToolCallStatus(db, record.id, "approved");
+  const handler = TOOL_HANDLERS[record.tool_name];
+  if (!handler) {
+    await updateToolCallStatus(db, record.id, "failed", { error: "Handler not found" });
+    throw new Error(`No handler for ${record.tool_name}`);
+  }
+
+  try {
+    const result = await handler(
+      record.arguments_json as Record<string, unknown>,
+      toolCtx
+    );
+    await updateToolCallStatus(db, record.id, "executed", result);
+    const response = formatToolResultResponse(record.tool_name, result);
+    await addMessage(db, sessionId, "assistant", response);
+    return { response, toolCalls: [record.tool_name] };
+  } catch (err) {
+    await updateToolCallStatus(db, record.id, "failed", { error: String(err) });
+    throw err;
+  }
+}
+
 function truncateToolResult(content: string): string {
   if (content.length <= MAX_TOOL_RESULT_BYTES) return content;
   const truncated = content.slice(0, MAX_TOOL_RESULT_BYTES);
@@ -432,8 +500,27 @@ export async function runAgent(input: AgentInput): Promise<AgentOutput> {
     };
   }
 
-  // Normal completion
-  const lastMessage = finalState.messages[finalState.messages.length - 1];
+  // Normal completion — prefer last AI message with text (may follow a ToolMessage after resume)
+  const messages = finalState.messages ?? [];
+  const lastAiWithContent = [...messages]
+    .reverse()
+    .find(
+      (m) =>
+        m instanceof AIMessage &&
+        typeof m.content === "string" &&
+        m.content.trim().length > 0
+    );
+
+  if (!lastAiWithContent && resumeDecision) {
+    const fallback = await resolvePendingToolCallFallback(input, resumeDecision);
+    if (fallback) return fallback;
+  }
+
+  const lastMessage = lastAiWithContent ?? messages[messages.length - 1];
+  if (!lastMessage) {
+    throw new Error("No agent response after graph execution");
+  }
+
   const responseText =
     typeof lastMessage.content === "string"
       ? lastMessage.content
@@ -498,10 +585,12 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
     // accumulate correctly into AIMessage.tool_calls (they stay empty). However the raw
     // format is fully preserved in additional_kwargs.tool_calls.
     // After invoking, we detect and repair that case so the rest of the graph works.
+    const t0llm = Date.now();
     const rawResponse = await modelWithTools.invoke(
       [new SystemMessage(systemPromptWithDate), ...state.messages],
       config
     );
+    console.log(`[agentNode] llm_ms=${Date.now() - t0llm}`);
 
     // Repair broken tool_calls accumulation (OpenRouter + LangChain streaming bug)
     let response = rawResponse;
@@ -783,6 +872,21 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
   }
   console.log(`[stream] done. tokens=${dbgTokens} responseLen=${finalResponse.length} stateOk=${!!finalStateOutput}`);
 
+  // streamEvents may omit __interrupt__ on chain output — read from checkpoint
+  try {
+    const snapshot = await app.getState(config);
+    const tasks = (snapshot as { tasks?: Array<{ interrupts?: Array<{ value: unknown }> }> }).tasks ?? [];
+    const taskInterrupts = tasks.flatMap((t) => t.interrupts ?? []);
+    if (taskInterrupts.length > 0) {
+      finalStateOutput = {
+        ...(snapshot.values as typeof GraphState.State),
+        [INTERRUPT]: taskInterrupts,
+      };
+    }
+  } catch (err) {
+    console.warn("[stream] getState failed:", err);
+  }
+
   // Use state as authoritative source for the final response text
   if (finalStateOutput) {
     const interrupts = (finalStateOutput as Record<string, unknown>)[INTERRUPT] as
@@ -828,6 +932,29 @@ export async function* runAgentStream(input: AgentInput): AsyncGenerator<StreamC
   );
 
   if (!finalResponse.trim()) {
+    // Fallback: pending HITL tool call may exist even when interrupt state was not captured
+    for (let i = toolCallNames.length - 1; i >= 0; i--) {
+      const tcName = toolCallNames[i];
+      const def = TOOL_CATALOG.find((t) => t.name === tcName);
+      const toolId = def?.id ?? tcName;
+      if (!toolRequiresConfirmation(toolId)) continue;
+      const record = await findExistingPendingToolCall(db, sessionId, toolId);
+      if (record) {
+        const args = (record.arguments_json ?? {}) as Record<string, unknown>;
+        const confirmMsg = buildConfirmationMessage(toolId, args);
+        const pendingConfirmation: PendingConfirmation = {
+          tool_call_id: record.id,
+          tool_name: toolId,
+          message: confirmMsg,
+          args,
+        };
+        await addMessage(db, sessionId, "assistant", confirmMsg, {
+          structured_payload: { type: "pending_confirmation", ...pendingConfirmation },
+        });
+        yield { type: "pending", data: pendingConfirmation, toolCalls: toolCallNames };
+        return;
+      }
+    }
     yield { type: "error", message: "No se obtuvo respuesta. Por favor intenta de nuevo o crea una nueva sesión." };
     return;
   }

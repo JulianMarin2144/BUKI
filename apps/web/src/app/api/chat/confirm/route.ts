@@ -72,6 +72,7 @@ export async function POST(request: Request) {
     // Resume the interrupted LangGraph with the human decision
     const result = await runAgent({
       resumeDecision: action as "approve" | "reject",
+      pendingToolCallId: toolCallId,
       userId: user.id,
       sessionId: toolCall.session_id,
       systemPrompt: (profile?.agent_system_prompt as string) ?? "Eres un asistente útil.",

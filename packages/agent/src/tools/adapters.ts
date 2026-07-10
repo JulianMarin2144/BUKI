@@ -24,16 +24,22 @@ export interface ToolContext {
 
 function isToolAvailable(toolId: string, ctx: ToolContext): boolean {
   const setting = ctx.enabledTools.find((t) => t.tool_id === toolId);
-  if (!setting?.enabled) return false;
-
   const def = TOOL_CATALOG.find((t) => t.id === toolId);
+
   if (def?.requires_integration) {
+    // Integration-gated tools: if no explicit setting exists, default to enabled
+    // (the integration check below acts as the gate). This means new integration
+    // tools work without manual DB seeding.
+    if (setting && !setting.enabled) return false;
+
     const hasIntegration = ctx.integrations.some(
       (i) => i.provider === def.requires_integration && i.status === "active"
     );
-    if (!hasIntegration) return false;
+    return hasIntegration;
   }
-  return true;
+
+  // Non-integration tools (bash, file ops, etc.): require explicit opt-in.
+  return setting?.enabled === true;
 }
 
 function ghHeaders(token: string) {
@@ -170,6 +176,9 @@ export const TOOL_HANDLERS: ToolHandlers = {
 
   buk_get_employee: async (input, ctx) =>
     executeBukTool("buk_get_employee", input, ctx.bukConfig!),
+
+  buk_get_vacations_available: async (input, ctx) =>
+    executeBukTool("buk_get_vacations_available", input, ctx.bukConfig!),
 
   buk_list_absences: async (input, ctx) =>
     executeBukTool("buk_list_absences", input, ctx.bukConfig!),

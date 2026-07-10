@@ -93,7 +93,10 @@ function formatEmployee(e: Record<string, unknown>, areaMap?: Map<string, string
   const role = job?.role as Record<string, unknown> | undefined;
   const areaId = String(job?.area_id ?? "");
   return {
-    person_id: e.person_id ?? e.id,
+    // `id` is the BUK internal record (ficha) ID — use this for direct API calls like vacations_available
+    id: e.id ?? e.person_id,
+    // `person_id` is BUK's shared person identifier (may differ from `id` in multi-ficha setups)
+    person_id: e.person_id,
     name: getEmployeeName(e),
     document_type: e.document_type,
     document_number: e.document_number,
@@ -223,13 +226,21 @@ function countByStatus(employees: Array<Record<string, unknown>>): {
   return { active, inactive, total: active + inactive };
 }
 
-/** Pure — build id→displayName map from a pre-fetched employee array. */
+/** Pure — build id→displayName map from a pre-fetched employee array.
+ *  Registers BOTH the raw `id` (ficha) and `person_id` as keys so name lookups
+ *  work regardless of which field BUK uses in absence/vacation records.
+ */
 function buildNameMap(employees: Array<Record<string, unknown>>): Map<string, string> {
   const map = new Map<string, string>();
   for (const e of employees) {
-    const id = String(e.person_id ?? e.id);
     const status = String(e.status ?? "").toLowerCase();
-    map.set(id, `${getEmployeeName(e)}${status !== "activo" ? ` (${e.status})` : ""}`);
+    const label = `${getEmployeeName(e)}${status !== "activo" ? ` (${e.status})` : ""}`;
+    // Always register the raw ficha `id`
+    if (e.id != null) map.set(String(e.id), label);
+    // Also register `person_id` so records that reference it resolve correctly
+    if (e.person_id != null && String(e.person_id) !== String(e.id)) {
+      map.set(String(e.person_id), label);
+    }
   }
   return map;
 }
@@ -376,6 +387,78 @@ export async function executeBukTool(
       };
     }
 
+    case "buk_get_vacations_available": {
+      if (!args.employee_id) throw new Error("Se requiere employee_id para consultar días de vacaciones disponibles.");
+
+      // Resolve the correct BUK internal ID.
+      // buk_list_employees exposes `person_id` which may differ from BUK's raw `id`.
+      // We try the given ID first, then fall back to the raw `id` from the employee cache.
+      const eid = Number(args.employee_id);
+      const params = new URLSearchParams();
+      if (args.discount === true) params.set("discount", "true");
+      const qs = params.size > 0 ? `?${params}` : "";
+
+      async function fetchVacBalance(numId: number) {
+        return bukFetch(config, `/employees/${numId}/vacations_available${qs}`);
+      }
+
+      let raw: Record<string, unknown> | null = null;
+      let usedId = eid;
+
+      // First attempt with the supplied ID
+      const attempt1 = await fetchVacBalance(eid).catch(() => null) as Record<string, unknown> | null;
+      if (attempt1 && !attempt1.errors) {
+        raw = attempt1;
+      } else {
+        // Fallback: look up the employee in cache and try with the BUK raw `id` field.
+        // (Model may have used person_id from an older session; raw `id` is the ficha ID.)
+        const allEmployees = await fetchAllEmployees(config);
+        const found = allEmployees.find(
+          (e) => String(e.id) === String(eid) ||
+                 String(e.person_id) === String(eid)
+        );
+        const rawId = found ? Number(found.id) : null;
+
+        if (rawId && rawId !== eid) {
+          usedId = rawId;
+          const attempt2 = await fetchVacBalance(rawId).catch(() => null) as Record<string, unknown> | null;
+          if (attempt2 && !attempt2.errors) raw = attempt2;
+        }
+      }
+
+      if (!raw) {
+        return {
+          employee_id: eid,
+          error: `No se encontraron datos de vacaciones para el empleado ${eid} en BUK. Es posible que no tenga políticas de vacaciones configuradas o que el ID sea incorrecto.`,
+        };
+      }
+
+      // Response shape: { employee_id, full_name, vacations: [{ name, stock, ... }] }
+      const vacations = (raw.vacations as Array<Record<string, unknown>> | undefined) ?? [];
+      const totalStock = vacations.reduce((sum, v) => sum + (Number(v.stock) || 0), 0);
+
+      if (vacations.length === 0) {
+        return {
+          employee_id: raw.employee_id ?? eid,
+          employee_name: raw.full_name ?? "—",
+          message: `El empleado no tiene políticas de vacaciones configuradas en BUK.`,
+        };
+      }
+
+      return {
+        employee_id: raw.employee_id ?? usedId,
+        employee_name: raw.full_name ?? "—",
+        total_available_days: totalStock,
+        breakdown: vacations.map((v) => ({
+          policy:         v.name,
+          available_days: v.stock,
+        })),
+        note: args.discount
+          ? "Saldo descontando vacaciones futuras ya programadas."
+          : "Saldo actual. Pasa discount=true para descontar vacaciones ya programadas a futuro.",
+      };
+    }
+
     case "buk_list_absences": {
       // Fetch absences and employee name map in parallel — both use cache on subsequent calls
       const [data, allEmployees] = await Promise.all([
@@ -414,8 +497,35 @@ export async function executeBukTool(
 
     case "buk_list_vacations": {
       if (args.employee_id) {
-        const data = await bukFetch(config, `/employees/${args.employee_id}/vacations`) as Record<string, unknown>;
-        return { employee_id: args.employee_id, vacations: unwrapArray(data) };
+        // Try the direct API call first with the supplied ID.
+        // If it returns 404, resolve ficha/person IDs from cache and retry the filter.
+        try {
+          const data = await bukFetch(config, `/employees/${args.employee_id}/vacations`) as Record<string, unknown>;
+          return { employee_id: args.employee_id, vacations: unwrapArray(data) };
+        } catch (err) {
+          const errMsg = String(err);
+          if (!errMsg.includes("404")) throw err;
+
+          // 404: resolve both ficha `id` and `person_id` via cache (no extra HTTP call)
+          console.warn(`[buk] employee ${args.employee_id} vacations 404 — falling back to global vacations`);
+          const allEmps = await fetchAllEmployees(config);
+          const empRecord = allEmps.find(
+            (e) => String(e.id) === String(args.employee_id) ||
+                   String(e.person_id) === String(args.employee_id)
+          );
+          const fichaId  = empRecord?.id  ?? args.employee_id;
+          const personId = empRecord?.person_id ?? args.employee_id;
+
+          const allVacations = await fetchAllVacations(config);
+          const filtered = allVacations.filter(
+            (v) => String(v.employee_id) === String(fichaId) ||
+                   String(v.employee_id) === String(personId)
+          );
+          if (filtered.length === 0) {
+            return { employee_id: fichaId, error: `Empleado ${fichaId} no encontrado en BUK o sin solicitudes de vacaciones registradas.` };
+          }
+          return { employee_id: fichaId, vacations: filtered };
+        }
       }
       // Fetch vacations and employee name map in parallel — both use cache on subsequent calls
       const [data, allEmployees] = await Promise.all([

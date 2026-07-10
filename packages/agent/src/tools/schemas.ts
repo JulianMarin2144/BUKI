@@ -45,6 +45,10 @@ export const TOOL_SCHEMAS = {
   buk_get_employee: z.object({
     id: z.number().int().describe("Employee ID in BUK"),
   }),
+  buk_get_vacations_available: z.object({
+    employee_id: z.number().int().describe("BUK employee ID (person_id) — required"),
+    discount: z.boolean().optional().describe("If true, deducts future scheduled vacations from the balance"),
+  }),
   buk_list_absences: z.object({}),
   buk_list_vacations: z.object({
     employee_id: z.number().int().optional().describe("Optional employee ID to get available vacation days"),
